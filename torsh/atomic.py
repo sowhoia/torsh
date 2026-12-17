@@ -27,8 +27,15 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
+import sys
 import tempfile
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 PRIVATE = 0o600
 SHARED = 0o644
@@ -37,50 +44,106 @@ SHARED = 0o644
 # (``*.resume``) skips them, and a sweep can recognise its own leftovers.
 _TMP_PREFIX = "."
 _TMP_SUFFIX = ".tmp"
+# Matches `.{name}.{pid}.{rand}.tmp` created by `write_bytes()`.
+_TMP_PID_RE = re.compile(r"^\..+\.(\d+)\.[^.]+\.tmp$")
 
 
-def write_bytes(path: Path, data: bytes, *, mode: int = PRIVATE) -> None:
+def _fsync_fd(fd: int) -> None:
+    """Flush file data all the way to persistent media."""
+    if sys.platform == "darwin" and fcntl is not None and hasattr(fcntl, "F_FULLFSYNC"):
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
+def _resolve_target(path: Path) -> Path:
+    """Preserve user dotfile symlinks by writing atomically onto their target."""
+    if path.is_symlink():
+        resolved = path.resolve()
+        if resolved.parent.is_dir():
+            return resolved
+    return path
+
+
+def write_bytes(path: Path, data: bytes, *, mode: int = PRIVATE, follow_symlinks: bool = False) -> None:
     """Write *data* to *path* atomically and durably.
 
     Creates the parent directory if needed.  Raises :class:`OSError` — the
-    same failures a plain write would produce, on the same call.
+    same failures a plain write would produce, on the same call.  Symlinks at
+    *path* are atomically replaced unless *follow_symlinks* is true.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
+    target = _resolve_target(path) if follow_symlinks else path
+    target.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(
-        dir=path.parent, prefix=f"{_TMP_PREFIX}{path.name}.{os.getpid()}.", suffix=_TMP_SUFFIX
+        dir=target.parent, prefix=f"{_TMP_PREFIX}{target.name}.{os.getpid()}.", suffix=_TMP_SUFFIX
     )
-    tmp = Path(name)
+    fd_owned = True
     try:
+        tmp = Path(name)
         with os.fdopen(fd, "wb") as handle:
+            fd_owned = False
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
-        # mkstemp already created it 0600; widen only when asked to.
-        if mode != PRIVATE:
+            # mkstemp already created it 0600; widen before fsync when asked.
+            if mode != PRIVATE and hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), mode)
+            _fsync_fd(handle.fileno())
+        if mode != PRIVATE and not hasattr(os, "fchmod"):
             os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        os.replace(tmp, target)
     except BaseException:
-        # Includes KeyboardInterrupt/SystemExit: never leave staging litter.
+        # Includes KeyboardInterrupt/SystemExit: never leak fd or staging litter.
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
-            tmp.unlink()
+            os.unlink(name)
         raise
-    _sync_dir(path.parent)
+    _sync_dir(target.parent)
 
 
-def write_text(path: Path, text: str, *, mode: int = PRIVATE) -> None:
+def write_text(path: Path, text: str, *, mode: int = PRIVATE, follow_symlinks: bool = False) -> None:
     """UTF-8 flavour of :func:`write_bytes`."""
-    write_bytes(path, text.encode("utf-8"), mode=mode)
+    write_bytes(path, text.encode("utf-8"), mode=mode, follow_symlinks=follow_symlinks)
+
+
+def _parse_tmp_pid(name: str) -> int | None:
+    match = _TMP_PID_RE.match(name)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0 or os.name != "posix":
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def sweep_stale(directory: Path) -> int:
     """Delete staging files a hard kill left behind; returns how many.
 
     :func:`write_bytes` cleans up after itself on any exception, so this only
-    ever finds litter from SIGKILL or a power cut.
+    ever finds litter from SIGKILL or a power cut.  Files belonging to a
+    still-running PID are left untouched so concurrent writers are never raced.
     """
     removed = 0
     with contextlib.suppress(OSError):
         for leftover in directory.glob(f"{_TMP_PREFIX}*{_TMP_SUFFIX}"):
+            pid = _parse_tmp_pid(leftover.name)
+            if pid is not None and _pid_alive(pid):
+                continue
             with contextlib.suppress(OSError):
                 leftover.unlink()
                 removed += 1

@@ -3,10 +3,11 @@
 ``torsh pause 3``, ``torsh rm ubuntu``, ``torsh resume all`` — every command
 that targets torrents accepts, in resolution order:
 
-1. the integer id shown in ``torsh ls``;
-2. an infohash or unique infohash prefix (≥ 4 chars);
-3. a group word: ``all``, ``active``, ``paused``, ``done``, ``seeding``,
-   ``downloading``, ``errored``;
+1. a group word: ``all``, ``active``, ``downloading``, ``seeding``, ``paused``,
+   ``queued``, ``done``, ``errored``;
+2. the integer id shown in ``torsh ls`` (falling back to an all-digit infohash
+   prefix of ≥ 4 chars when no torrent has that id);
+3. an infohash or unique infohash prefix (≥ 4 chars);
 4. a case-insensitive name substring — it must match exactly one torrent,
    otherwise the error lists the candidates so the user can disambiguate.
 """
@@ -25,7 +26,8 @@ GROUPS: dict[str, Callable[[Torrent], bool]] = {
     "active": lambda t: t["status"] in {"downloading", "seeding", "metadata", "checking", "moving"},
     "downloading": lambda t: t["status"] == "downloading",
     "seeding": lambda t: t["status"] == "seeding",
-    "paused": lambda t: t["status"] in {"paused", "queued"},
+    "paused": lambda t: t["status"] == "paused",
+    "queued": lambda t: t["status"] == "queued",
     "done": lambda t: t["progress"] >= 1.0,
     "errored": lambda t: t["status"] == "error",
 }
@@ -81,19 +83,31 @@ def _by_group(text: str, torrents: list[Torrent]) -> list[Torrent]:
     return matched
 
 
+def _format_candidates(matched: list[Torrent]) -> str:
+    names = ", ".join(f"#{t['id']} {t['name'][:40]}" for t in matched[:5])
+    more = "…" if len(matched) > 5 else ""
+    return f"{names}{more}"
+
+
 def _by_id(text: str, torrents: list[Torrent]) -> list[Torrent]:
     """The integer shown in ``torsh ls``.
 
     Never falls through to the name stage: a wrong number is a typo, and
     quietly treating ``5`` as a name fragment could act on the wrong torrent.
+    An all-digit prefix of ≥ 4 chars that matches no id is still tried as an
+    infohash prefix (hex hashes can begin with digits).
     """
-    if not text.isdigit():
+    if not (text.isascii() and text.isdigit()):
         return []
     wanted = int(text)
     matched = [t for t in torrents if t["id"] == wanted]
-    if not matched:
-        raise SelectorError(f"no torrent with id {wanted} — see `torsh ls`")
-    return matched
+    if matched:
+        return matched
+    if len(text) >= 4:
+        by_hash = _by_hash(text, torrents)
+        if by_hash:
+            return by_hash
+    raise SelectorError(f"no torrent with id {wanted} — see `torsh ls`")
 
 
 def _by_hash(text: str, torrents: list[Torrent]) -> list[Torrent]:
@@ -106,7 +120,8 @@ def _by_hash(text: str, torrents: list[Torrent]) -> list[Torrent]:
         return []
     matched = [t for t in torrents if t["hash"].startswith(text.lower())]
     if len(matched) > 1:
-        raise SelectorError(f"hash prefix '{text}' is ambiguous ({len(matched)} matches)")
+        candidates = _format_candidates(matched)
+        raise SelectorError(f"hash prefix '{text}' is ambiguous ({len(matched)} matches): {candidates}")
     return matched
 
 
@@ -121,9 +136,18 @@ def _by_name(text: str, torrents: list[Torrent]) -> list[Torrent]:
         return matched
     if not matched:
         raise SelectorError(f"nothing matches '{text}' — see `torsh ls`")
-    names = ", ".join(f"#{t['id']} {t['name'][:40]}" for t in matched[:5])
-    more = "…" if len(matched) > 5 else ""
-    raise SelectorError(f"'{text}' matches {len(matched)} torrents: {names}{more}")
+    raise SelectorError(f"'{text}' matches {len(matched)} torrents: {_format_candidates(matched)}")
+
+
+def resolve_one(selector: str, torrents: list[Torrent]) -> Torrent:
+    """Resolve *selector* to a single torrent, or raise :class:`SelectorError`."""
+    matched = resolve(selector, torrents)
+    if len(matched) > 1:
+        candidates = _format_candidates(matched)
+        raise SelectorError(
+            f"'{selector.strip()}' matches {len(matched)} torrents (expected one): {candidates}"
+        )
+    return matched[0]
 
 
 def resolve_many(selectors: list[str], torrents: list[Torrent]) -> list[Torrent]:

@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -63,14 +64,18 @@ def runtime_dir() -> Path:
     """Short per-user directory for the RPC socket, tmux-style.
 
     ``AF_UNIX`` paths are capped at ~104 bytes on macOS/BSD, so the socket
-    cannot live under an arbitrary (possibly deep) state dir.  The location
-    is deliberately *not* derived from ``$XDG_RUNTIME_DIR``: an env-dependent
-    path would make a cron/ssh session (no XDG vars) miss the desktop
-    session's daemon and autostart a second one over the same state dir.
-    :func:`ensure_dirs` verifies ownership before use, like tmux does.
+    cannot live under an arbitrary (possibly deep) state dir.  On POSIX we
+    deliberately anchor to ``/tmp`` rather than ``$TMPDIR`` or
+    ``$XDG_RUNTIME_DIR``: macOS sets a per-session ``$TMPDIR`` under
+    ``/var/folders/...`` for GUI apps that SSH/cron sessions do not share,
+    which would cause a second daemon to start over the same state dir.
+    :func:`ensure_dirs` verifies ownership and directory type before use,
+    like tmux does.
     """
     # getuid is POSIX-only; on Windows gettempdir() is already per-user.
     uid = os.getuid() if hasattr(os, "getuid") else "user"
+    if os.name == "posix":
+        return Path("/tmp") / f"torsh-{uid}"  # noqa: S108 - tmux-style fixed dir; ensure_dirs() enforces uid & 0700
     return Path(tempfile.gettempdir()) / f"torsh-{uid}"
 
 
@@ -91,6 +96,10 @@ def socket_path() -> Path:
 
 def pid_file() -> Path:
     return state_dir() / "daemon.pid"
+
+
+def lock_file() -> Path:
+    return state_dir() / "daemon.lock"
 
 
 def daemon_log_file() -> Path:
@@ -115,19 +124,29 @@ def default_download_dir() -> Path:
 
 def ensure_dirs() -> None:
     """Create every directory torsh writes to (idempotent)."""
-    for d in (config_dir(), state_dir(), cache_dir(), resume_dir()):
+    state = state_dir()
+    for d in (config_dir(), state, cache_dir(), resume_dir()):
         d.mkdir(parents=True, exist_ok=True)
     # State can contain resume data for private torrents; keep it to the user.
-    # Best-effort: a deliberately shared/foreign state dir must not be fatal.
-    with contextlib.suppress(OSError):
-        os.chmod(state_dir(), 0o700)
+    # Skip symlinks so we never chmod a foreign target, and suppress OSError
+    # so a deliberately shared/foreign state dir is not fatal.
+    if not state.is_symlink():
+        with contextlib.suppress(OSError):
+            os.chmod(state, 0o700)
 
     runtime = runtime_dir()
-    runtime.mkdir(parents=True, exist_ok=True)
+    try:
+        runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except FileExistsError:
+        if hasattr(os, "getuid"):
+            raise PermissionError(f"{runtime} exists and is not a directory — refusing to use it") from None
+        raise
     if hasattr(os, "getuid"):
-        # The runtime dir lives under a world-writable tmpdir: refuse to
-        # place a socket inside a directory someone else pre-created.
-        owner = runtime.stat().st_uid
-        if owner != os.getuid():
-            raise PermissionError(f"{runtime} is owned by uid {owner}, not you — refusing to use it")
-    os.chmod(runtime, 0o700)
+        # The runtime dir lives under a world-writable /tmp: refuse symlinks,
+        # non-directories, or a directory someone else pre-created.
+        st = os.lstat(runtime)
+        if not stat.S_ISDIR(st.st_mode):
+            raise PermissionError(f"{runtime} is not a real directory — refusing to use it")
+        if st.st_uid != os.getuid():
+            raise PermissionError(f"{runtime} is owned by uid {st.st_uid}, not you — refusing to use it")
+        os.chmod(runtime, 0o700)

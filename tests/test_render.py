@@ -205,3 +205,201 @@ def test_both_renderers_know_every_status_the_engine_can_emit():
     assert emitted <= set(render.STATUS_STYLE), "the CLI is missing a status"
     assert emitted <= set(STATUS_GLYPHS), "the TUI is missing a status"
     assert set(render.STATUS_STYLE) == set(STATUS_GLYPHS), "the two surfaces disagree"
+
+
+def test_safe_str_strips_ansi_and_control_chars():
+    raw = "\x1b[31mred\x1b[0m\x00\x07\x08ok\tline1\nline2\x7f"
+    assert render.safe_str(raw) == "redok\tline1\nline2"
+
+
+def test_markup_injection_is_rendered_literally():
+    evil_name = "[SubsPlease] AC[/]DC [link=http://x]y[/link]\x1b[31m"
+    table_out = _capture(
+        render.torrent_table([_torrent(name=evil_name)], title="[bold]List[/]", width=200), width=200
+    )
+    assert "[SubsPlease]" in table_out
+    assert "AC[/]DC" in table_out
+    assert "[link=http://x]y[/link]" in table_out
+    assert "\x1b" not in table_out
+
+    detail_out = _capture(
+        render.detail_panel(
+            _detail(
+                name=evil_name,
+                save_path="/srv/[bold]dir[/]",
+                comment="[red]comment[/]",
+                creator="[italic]creator[/]",
+                current_tracker="http://tracker.example/[a]/announce",
+                error="[bold]boom[/]\x07",
+            )
+        ),
+        width=200,
+    )
+    assert "[SubsPlease]" in detail_out
+    assert "/srv/[bold]dir[/]" in detail_out
+    assert "[red]comment[/]" in detail_out
+    assert "[italic]creator[/]" in detail_out
+    assert "[bold]boom[/]" in detail_out
+    assert "\x07" not in detail_out
+
+    files_out = _capture(
+        render.files_table(
+            [
+                {
+                    "index": 0,
+                    "path": "[SubsPlease]/AC[/]DC.mkv",
+                    "size": 1024,
+                    "progress": 0.5,
+                    "priority_label": "high",
+                }
+            ]
+        ),
+        width=140,
+    )
+    assert "[SubsPlease]/AC[/]DC.mkv" in files_out
+
+    peers_out = _capture(
+        render.peers_table(
+            [
+                {
+                    "address": "10.0.0.1:6881",
+                    "client": "[bold]AC[/]DC\x1b[31m",
+                    "down_rate": 0,
+                    "up_rate": 0,
+                    "progress": 1.0,
+                    "connection": "TCP",
+                }
+            ]
+        ),
+        width=140,
+    )
+    assert "[bold]AC[/]DC" in peers_out
+    assert "\x1b" not in peers_out
+
+    trackers_out = _capture(
+        render.trackers_table(
+            [
+                {
+                    "url": "http://t.example/[x]/announce",
+                    "tier": 0,
+                    "working": False,
+                    "message": "[red]bad[/]\x1b[31m",
+                    "fails": 2,
+                    "seeds": 0,
+                    "leeches": 0,
+                }
+            ]
+        ),
+        width=140,
+    )
+    assert "http://t.example/[x]/announce" in trackers_out
+    assert "[red]bad[/]" in trackers_out
+    assert "\x1b" not in trackers_out
+
+
+def test_progress_cell_uses_status_color_when_finished_not_active():
+    from rich.progress_bar import ProgressBar
+
+    seeding_grid = render.progress_cell(1.0, "seeding")
+    paused_grid = render.progress_cell(1.0, "paused")
+    assert not isinstance(seeding_grid, str)
+    assert not isinstance(paused_grid, str)
+    seeding_bar = next(c for col in seeding_grid.columns for c in col._cells if isinstance(c, ProgressBar))
+    paused_bar = next(c for col in paused_grid.columns for c in col._cells if isinstance(c, ProgressBar))
+    assert seeding_bar.finished_style == render.GREEN
+    assert paused_bar.finished_style == render.DIM
+
+
+def test_detail_panel_renders_extended_metadata_and_piece_bar():
+    out = _capture(
+        render.detail_panel(
+            _detail(
+                creator="torsh/1.0.0",
+                current_tracker="http://tracker.example/announce",
+                next_announce=95,
+                active_for=3665,
+                piece_count=4,
+                pieces_have=2,
+                piece_size=16384,
+                pieces_map=[1.0, 0.75, 0.25, 0.0],
+            )
+        ),
+        width=140,
+    )
+    assert "torsh/1.0.0" in out
+    assert "http://tracker.example/announce" in out
+    assert "1m 35s" in out
+    assert "1h 01m" in out
+    for glyph in ("█", "▓", "▒", "░"):
+        assert glyph in out
+
+
+def test_tables_adapt_column_widths_dynamically():
+    files = [
+        {
+            "index": 0,
+            "path": "a/" + "x" * 100 + ".mkv",
+            "size": 100,
+            "progress": 1.0,
+            "priority_label": "normal",
+        }
+    ]
+    narrow = render.files_table(files, width=60)
+    wide = render.files_table(files, width=160)
+    assert (narrow.columns[1].max_width or 0) < (wide.columns[1].max_width or 0)
+
+    peers = [
+        {
+            "address": "1.2.3.4:1234",
+            "client": "Client " + "v" * 40,
+            "down_rate": 0,
+            "up_rate": 0,
+            "progress": 0.5,
+            "connection": "TCP",
+        }
+    ]
+    assert (render.peers_table(peers, width=80).columns[1].max_width or 0) < (
+        render.peers_table(peers, width=140).columns[1].max_width or 0
+    )
+
+    trackers = [
+        {
+            "url": "http://tracker.example/" + "p" * 80,
+            "tier": 0,
+            "working": True,
+            "message": "",
+            "fails": 0,
+            "seeds": 1,
+            "leeches": 0,
+        }
+    ]
+    assert (render.trackers_table(trackers, width=80).columns[0].max_width or 0) < (
+        render.trackers_table(trackers, width=160).columns[0].max_width or 0
+    )
+
+
+def test_session_panel_surfaces_listen_error():
+    out = _capture(
+        render.session_panel(
+            {
+                "torrents": 0,
+                "active": 0,
+                "paused": 0,
+                "down_rate": 0,
+                "up_rate": 0,
+                "downloaded": 0,
+                "uploaded": 0,
+                "limits": {"down": 0, "up": 0},
+                "dht_nodes": 0,
+                "listen_port": 0,
+                "engine": "libtorrent 2.0",
+                "listen_error": "address already in use",
+            }
+        )
+    )
+    assert "address already in use" in out
+
+
+def test_safe_str_strips_osc_and_c1_preserving_tab_newline():
+    raw = "ok\t1\n\x1b]0;evil-title\x07\x1b]2;st\x1b\\\x9b31mred\x1b[32mgreen"
+    assert render.safe_str(raw) == "ok\t1\nredgreen"

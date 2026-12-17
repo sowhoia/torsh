@@ -24,11 +24,20 @@ from torsh.units import (
         (1536, "1.5 KiB"),
         (1048576, "1.0 MiB"),
         (3 * 1024**3, "3.0 GiB"),
+        (1023.99 * 1024, "1.0 MiB"),
+        (1023.99 * 1024**2, "1.0 GiB"),
         (None, "—"),
+        (float("nan"), "—"),
+        (float("inf"), "—"),
     ],
 )
 def test_fmt_size(value, expected):
     assert fmt_size(value) == expected
+
+
+def test_fmt_size_rollover_respects_precision():
+    assert fmt_size(1023.99 * 1024, precision=2) == "1023.99 KiB"
+    assert fmt_size(1023.999 * 1024, precision=2) == "1.00 MiB"
 
 
 def test_fmt_rate_zero_is_quiet():
@@ -64,7 +73,10 @@ def test_parse_size(text, expected):
     assert parse_size(text) == expected
 
 
-@pytest.mark.parametrize("bad", ["", "abc", "12q", "1.2.3", "-5M"])
+@pytest.mark.parametrize(
+    "bad",
+    ["", "abc", "12q", "1.2.3", "-5M", True, False, float("nan"), float("inf"), float("-inf")],
+)
 def test_parse_size_rejects_garbage(bad):
     with pytest.raises(ValueError):
         parse_size(bad)
@@ -75,6 +87,9 @@ def test_parse_size_rejects_garbage(bad):
     [
         (None, "—"),
         (-1, "—"),
+        (float("nan"), "—"),
+        (float("inf"), "∞"),
+        (float("-inf"), "—"),
         (0, "0s"),
         (42, "42s"),
         (60, "1m 00s"),

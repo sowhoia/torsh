@@ -90,3 +90,146 @@ def test_sweep_stale_removes_only_leftovers(tmp_path):
 
 def test_sweep_stale_tolerates_a_missing_directory(tmp_path):
     assert atomic.sweep_stale(tmp_path / "gone") == 0
+
+
+def test_sweep_stale_skips_live_pid_and_removes_dead_pid(tmp_path, monkeypatch):
+    live = tmp_path / f".config.toml.{os.getpid()}.abcd1234.tmp"
+    dead = tmp_path / ".config.toml.999999.efgh5678.tmp"
+    foreign = tmp_path / ".config.toml.424242.ijkl9012.tmp"
+    live.write_bytes(b"in flight")
+    dead.write_bytes(b"crashed")
+    foreign.write_bytes(b"other user")
+
+    real_kill = os.kill
+
+    def fake_kill(pid, sig):
+        if pid == 999999:
+            raise ProcessLookupError
+        if pid == 424242:
+            raise PermissionError
+        return real_kill(pid, sig)
+
+    monkeypatch.setattr(atomic.os, "kill", fake_kill)
+
+    assert atomic.sweep_stale(tmp_path) == 1
+    assert live.exists()
+    assert foreign.exists()
+    assert not dead.exists()
+
+
+def test_fdopen_failure_closes_fd_and_unlinks_staging(tmp_path, monkeypatch):
+    target = tmp_path / "state"
+    closed: list[int] = []
+    real_close = os.close
+
+    def spy_close(fd):
+        closed.append(fd)
+        return real_close(fd)
+
+    def boom_fdopen(fd, *args, **kwargs):
+        raise OSError("fdopen failed")
+
+    monkeypatch.setattr(atomic.os, "close", spy_close)
+    monkeypatch.setattr(atomic.os, "fdopen", boom_fdopen)
+
+    with pytest.raises(OSError, match="fdopen failed"):
+        atomic.write_bytes(target, b"payload")
+
+    assert len(closed) == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_fchmod_runs_before_fsync_and_chmod_fallback(tmp_path, monkeypatch):
+    events: list[str] = []
+    real_fchmod = getattr(os, "fchmod", None)
+
+    if real_fchmod is not None:
+
+        def spy_fchmod(fd, mode):
+            events.append("fchmod")
+            return real_fchmod(fd, mode)
+
+        def spy_fsync(fd):
+            events.append("fsync")
+
+        monkeypatch.setattr(atomic.os, "fchmod", spy_fchmod)
+        monkeypatch.setattr(atomic, "_fsync_fd", spy_fsync)
+
+        target = tmp_path / "shared.txt"
+        atomic.write_bytes(target, b"hi", mode=atomic.SHARED)
+        assert events == ["fchmod", "fsync"]
+        assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+    # Fallback when os.fchmod is unavailable (e.g. Windows).
+    monkeypatch.delattr(atomic.os, "fchmod", raising=False)
+    fallback = tmp_path / "fallback.txt"
+    atomic.write_bytes(fallback, b"hi", mode=atomic.SHARED)
+    assert stat.S_IMODE(fallback.stat().st_mode) == 0o644
+
+
+def test_fsync_fd_darwin_fullfsync_and_fallback(tmp_path, monkeypatch):
+    f = tmp_path / "probe"
+    f.write_bytes(b"data")
+    calls: list[str] = []
+
+    class FakeFcntl:
+        F_FULLFSYNC = 51
+
+        @staticmethod
+        def fcntl(fd, op):
+            calls.append(f"fcntl:{op}")
+            return 0
+
+    monkeypatch.setattr(atomic.sys, "platform", "darwin")
+    monkeypatch.setattr(atomic, "fcntl", FakeFcntl)
+    monkeypatch.setattr(atomic.os, "fsync", lambda fd: calls.append("fsync"))
+
+    with f.open("rb") as handle:
+        atomic._fsync_fd(handle.fileno())
+    assert calls == ["fcntl:51"]
+
+    # Fallback to os.fsync when F_FULLFSYNC raises OSError (e.g. virtual FS).
+    calls.clear()
+
+    class FailingFcntl:
+        F_FULLFSYNC = 51
+
+        @staticmethod
+        def fcntl(fd, op):
+            raise OSError("not supported")
+
+    monkeypatch.setattr(atomic, "fcntl", FailingFcntl)
+    with f.open("rb") as handle:
+        atomic._fsync_fd(handle.fileno())
+    assert calls == ["fsync"]
+
+
+def test_write_replaces_symlink_by_default_and_follows_when_opted_in(tmp_path):
+    dotfiles = tmp_path / "dotfiles"
+    dotfiles.mkdir()
+    real_file = dotfiles / "config.toml"
+    real_file.write_text("old = 1\n", encoding="utf-8")
+
+    # Default follow_symlinks=False must replace the symlink itself without clobbering target.
+    untouched_link = tmp_path / "export.torrent"
+    untouched_link.symlink_to(real_file)
+    atomic.write_text(untouched_link, "replaced\n")
+    assert not untouched_link.is_symlink()
+    assert real_file.read_text(encoding="utf-8") == "old = 1\n"
+
+    # Opt-in follow_symlinks=True preserves dotfile symlink and updates target.
+    link = tmp_path / "config.toml"
+    link.symlink_to(real_file)
+    atomic.write_text(link, "new = 2\n", follow_symlinks=True)
+    assert link.is_symlink()
+    assert link.resolve() == real_file.resolve()
+    assert real_file.read_text(encoding="utf-8") == "new = 2\n"
+
+
+def test_write_replaces_broken_symlink_with_missing_parent(tmp_path):
+    link = tmp_path / "dangling.toml"
+    link.symlink_to(tmp_path / "missing_dir" / "target.toml")
+
+    atomic.write_text(link, "ok = true\n", follow_symlinks=True)
+    assert not link.is_symlink()
+    assert link.read_text(encoding="utf-8") == "ok = true\n"

@@ -71,13 +71,14 @@ Sparkline {
 
 #filter-bar {
     dock: top;
-    height: 0;
+    display: none;
     background: $surface;
     padding: 0 1;
     layout: horizontal;
 }
 
 #filter-bar.-visible {
+    display: block;
     height: 3;
     border-bottom: solid $panel;
 }
@@ -103,6 +104,10 @@ Sparkline {
     width: 1fr;
     height: 100%;
     scrollbar-gutter: stable;
+}
+
+#torrents.-disconnected {
+    opacity: 60%;
 }
 
 DataTable > .datatable--header {
@@ -189,6 +194,28 @@ TorshModal {
 #help-scroll {
     height: 1fr;
     scrollbar-gutter: stable;
+}
+
+#prio-dialog {
+    height: 90%;
+    max-height: 32;
+}
+
+#prio-table {
+    height: 1fr;
+    min-height: 4;
+    margin-top: 1;
+}
+
+#add-dialog {
+    height: 90%;
+    max-height: 24;
+}
+
+#add-dialog TextArea {
+    height: 1fr;
+    min-height: 3;
+    max-height: 6;
 }
 
 .dialog-title {

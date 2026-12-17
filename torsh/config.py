@@ -15,9 +15,13 @@ Design rules:
 
 from __future__ import annotations
 
+import contextlib
+import math
 import os
 import re
 import sys
+import threading
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
@@ -27,13 +31,36 @@ if sys.version_info >= (3, 11):
 else:  # pragma: no cover - exercised only on 3.10
     import tomli as tomllib
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
 from . import atomic, log, paths
+from ._theme import MAX_RATE
 from .select import GROUPS, SORT_KEYS  # the one registry of sort keys / status groups
 from .units import parse_size
 
 LOG = log.get(__name__)
 
 _MAX_REFRESH_HZ = 10.0
+_ENCRYPTION_MODES = frozenset({"require", "prefer", "allow"})
+_CONFIG_LOCK = threading.Lock()
+
+_INT_BOUNDS: dict[str, tuple[int, int]] = {
+    "network.port": (0, 65535),
+    "network.max_connections": (16, 10_000),
+    "limits.active_downloads": (1, 1000),
+    "limits.active_seeds": (1, 1000),
+    "limits.download": (0, MAX_RATE),
+    "limits.upload": (0, MAX_RATE),
+}
+
+_FLOAT_BOUNDS: dict[str, tuple[float, float | None]] = {
+    "limits.ratio": (0.0, None),
+    "ui.refresh_hz": (0.2, _MAX_REFRESH_HZ),
+    "daemon.resume_save_minutes": (0.5, 60.0),
+}
 
 
 @dataclass
@@ -64,6 +91,7 @@ class LimitsConfig:
 @dataclass
 class NetworkConfig:
     port: int = 0  # listen port, 0 = pick at random
+    interface: str = ""  # optional interface / IP for listen & outgoing_interfaces
     dht: bool = True
     upnp: bool = True
     natpmp: bool = True
@@ -113,24 +141,33 @@ def _coerce_bool(value: Any, default: bool) -> bool:
 
 
 def _coerce_int(value: Any, default: int) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, float) and not math.isfinite(value):
+        return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _coerce_float(value: Any, default: float) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return default
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if math.isfinite(result) else default
 
 
 def _coerce_rate(value: Any, default: int) -> int:
     """Rate limits accept human strings in the file too."""
+    if isinstance(value, bool):
+        return default
     try:
         return max(0, parse_size(value))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -148,16 +185,24 @@ def _coerce_field(name: str, value: Any, default: Any) -> Any:
     return value if value is not None else default
 
 
+def _clamp_float(value: float, lo: float, hi: float, default: float) -> float:
+    if not math.isfinite(value):
+        return default
+    return min(hi, max(lo, value))
+
+
 def _clamp(config: Config) -> Config:
     net, lim, ui = config.network, config.limits, config.ui
     net.port = min(65535, max(0, net.port))
-    if net.encryption not in {"require", "prefer", "allow"}:
+    if net.encryption not in _ENCRYPTION_MODES:
         net.encryption = "prefer"
     net.max_connections = min(10_000, max(16, net.max_connections))
+    lim.download = min(MAX_RATE, max(0, lim.download))
+    lim.upload = min(MAX_RATE, max(0, lim.upload))
     lim.active_downloads = min(1000, max(1, lim.active_downloads))
     lim.active_seeds = min(1000, max(1, lim.active_seeds))
-    lim.ratio = max(0.0, lim.ratio)
-    ui.refresh_hz = min(_MAX_REFRESH_HZ, max(0.2, ui.refresh_hz))
+    lim.ratio = 0.0 if not math.isfinite(lim.ratio) else max(0.0, lim.ratio)
+    ui.refresh_hz = _clamp_float(ui.refresh_hz, 0.2, _MAX_REFRESH_HZ, UIConfig.refresh_hz)
     # A nonsense sort/filter is repaired here rather than in each frontend:
     # the TUI would silently ignore it, and `config list` would keep showing
     # a setting that does nothing.
@@ -165,7 +210,9 @@ def _clamp(config: Config) -> Config:
         ui.sort = UIConfig.sort
     if ui.status_filter not in GROUPS:
         ui.status_filter = UIConfig.status_filter
-    config.daemon.resume_save_minutes = min(60.0, max(0.5, config.daemon.resume_save_minutes))
+    config.daemon.resume_save_minutes = _clamp_float(
+        config.daemon.resume_save_minutes, 0.5, 60.0, DaemonConfig.resume_save_minutes
+    )
     return config
 
 
@@ -197,12 +244,13 @@ def to_dict(config: Config) -> dict[str, Any]:
     return result
 
 
-def load(*, env: bool = True) -> Config:
-    """Read the config file, falling back to (and writing) defaults.
+def load(*, env: bool = True, create: bool = True) -> Config:
+    """Read the config file, falling back to (and optionally writing) defaults.
 
     ``env=False`` skips the ``TORSH_*`` overrides — required for every
     load-modify-save cycle, otherwise a per-process override would be
-    baked into the file permanently.
+    baked into the file permanently.  ``create=False`` avoids writing a new
+    config file on first load.
     """
     file = paths.config_file()
     data: dict[str, Any] = {}
@@ -219,10 +267,14 @@ def load(*, env: bool = True) -> Config:
         if legacy:
             data = legacy
     config = _from_dict(data)
-    if not file.exists():
-        save(config)  # materialise defaults before env overrides can leak in
+    if create and not file.exists():
+        try:
+            save(config)  # materialise defaults before env overrides can leak in
+        except OSError as exc:
+            LOG.warning("could not write default config %s: %s", file, exc)
     if env:
         _apply_env_overrides(config)
+        _clamp(config)
     return config
 
 
@@ -248,7 +300,43 @@ def save(config: Config) -> None:
 
     # Atomic: `torsh config set`, the TUI persisting its sort order and the
     # daemon persisting speed limits can all land at the same moment.
-    atomic.write_text(paths.config_file(), tomli_w.dumps(to_dict(_clamp(config))))
+    atomic.write_text(paths.config_file(), tomli_w.dumps(to_dict(_clamp(config))), follow_symlinks=True)
+
+
+@contextlib.contextmanager
+def _config_file_lock() -> Iterator[None]:
+    lock_path = paths.config_dir() / ".config.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with _CONFIG_LOCK:
+        if fcntl is None:  # pragma: no cover - Windows
+            yield
+            return
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, atomic.PRIVATE)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def update_config(mutator: Callable[[Config], None]) -> Config:
+    """Atomically load, mutate, and save the on-disk config under a lock.
+
+    Serialises concurrent read-modify-write callers across threads and
+    processes so updates to different keys never clobber one another.
+    Refuses to overwrite a syntactically broken config file with defaults.
+    """
+    with _config_file_lock():
+        broken = parse_error()
+        if broken is not None:
+            raise ValueError(f"config at {paths.config_file()} is not valid TOML: {broken}")
+        cfg = load(env=False, create=False)
+        mutator(cfg)
+        save(cfg)
+        return cfg
 
 
 def _apply_env_overrides(config: Config) -> None:
@@ -275,10 +363,14 @@ def _migrate_legacy_yaml() -> dict[str, Any] | None:
         text = legacy.read_text(encoding="utf-8")
     except OSError:
         return None
-    match = re.search(r"^\s*download_dir:\s*(.+?)\s*$", text, re.MULTILINE)
+    match = re.search(
+        r"""^\s*download_dir:\s*(?:"([^"]*)"|'([^']*)'|([^#\r\n]+?))\s*(?:#.*)?$""",
+        text,
+        re.MULTILINE,
+    )
     if not match:
         return None
-    value = match.group(1).strip("'\"")
+    value = next((g for g in match.groups() if g is not None), "").strip()
     if not value:
         return None
     return {"downloads": {"dir": value}}
@@ -310,37 +402,71 @@ def get_key(config: Config, dotted: str) -> Any:
         raise KeyError(dotted) from None
 
 
+def _parse_key_value(dotted: str, key: str, current: Any, raw: str) -> Any:
+    if key in {"download", "upload"}:
+        return parse_size(raw)  # raises ValueError with a helpful message
+    if isinstance(current, bool):
+        cleaned = raw.strip().lower()
+        if cleaned not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
+            raise ValueError(f"{dotted} expects true/false, got {raw!r}")
+        return cleaned in {"1", "true", "yes", "on"}
+    if isinstance(current, int):
+        try:
+            return int(raw)
+        except ValueError:
+            raise ValueError(f"{dotted} expects an integer, got {raw!r}") from None
+    if isinstance(current, float):
+        try:
+            return float(raw)
+        except ValueError:
+            raise ValueError(f"{dotted} expects a number, got {raw!r}") from None
+    return raw
+
+
+def _validate_float_bound(dotted: str, value: float, lo: float, hi: float | None) -> None:
+    if not math.isfinite(value) or value < lo or (hi is not None and value > hi):
+        bound = f">= {lo}" if hi is None else f"between {lo} and {hi}"
+        raise ValueError(f"{dotted} must be {bound}, got {value}")
+
+
+def _validate_enum(dotted: str, value: str) -> None:
+    if dotted == "network.encryption" and value not in _ENCRYPTION_MODES:
+        choices = ", ".join(sorted(_ENCRYPTION_MODES))
+        raise ValueError(f"{dotted} must be one of {choices}, got {value!r}")
+    if dotted == "ui.sort" and value.lstrip("-") not in SORT_KEYS:
+        choices = ", ".join(SORT_KEYS)
+        raise ValueError(f"{dotted} must be one of {choices} (optional '-' prefix), got {value!r}")
+    if dotted == "ui.status_filter" and value not in GROUPS:
+        choices = ", ".join(GROUPS)
+        raise ValueError(f"{dotted} must be one of {choices}, got {value!r}")
+
+
+def _validate_value(dotted: str, value: Any) -> None:
+    if dotted in _INT_BOUNDS:
+        int_lo, int_hi = _INT_BOUNDS[dotted]
+        if not (int_lo <= value <= int_hi):
+            raise ValueError(f"{dotted} must be between {int_lo} and {int_hi}, got {value}")
+        return
+    if dotted in _FLOAT_BOUNDS:
+        float_lo, float_hi = _FLOAT_BOUNDS[dotted]
+        _validate_float_bound(dotted, value, float_lo, float_hi)
+        return
+    if isinstance(value, str):
+        _validate_enum(dotted, value)
+
+
 def set_key(config: Config, dotted: str, raw: str) -> Any:
     """Set a dotted key from string input, returning the coerced value.
 
     Unlike file loading (which is forgiving), explicit ``config set`` input
-    raises :class:`ValueError` on garbage so the user sees what went wrong.
+    raises :class:`ValueError` on invalid types, enums, or out-of-range values
+    so the user sees what went wrong instead of getting silently clamped.
     """
     section_name, _, key = dotted.partition(".")
     current = get_key(config, dotted)  # raises KeyError for unknown keys
     section = getattr(config, section_name)
 
-    value: Any
-    if key in {"download", "upload"}:
-        value = parse_size(raw)  # raises ValueError with a helpful message
-    elif isinstance(current, bool):
-        cleaned = raw.strip().lower()
-        if cleaned not in {"1", "0", "true", "false", "yes", "no", "on", "off"}:
-            raise ValueError(f"{dotted} expects true/false, got {raw!r}")
-        value = cleaned in {"1", "true", "yes", "on"}
-    elif isinstance(current, int):
-        try:
-            value = int(raw)
-        except ValueError:
-            raise ValueError(f"{dotted} expects an integer, got {raw!r}") from None
-    elif isinstance(current, float):
-        try:
-            value = float(raw)
-        except ValueError:
-            raise ValueError(f"{dotted} expects a number, got {raw!r}") from None
-    else:
-        value = raw
-
+    value = _parse_key_value(dotted, key, current, raw)
+    _validate_value(dotted, value)
     setattr(section, key, value)
-    _clamp(config)
     return getattr(section, key)

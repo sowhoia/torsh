@@ -4,6 +4,55 @@ All notable changes to torsh are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project uses [semantic versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Modular engine package** (`torsh/engine/`) split into `protocol`, `store`,
+  `fetch`, `create`, `libtorrent`, and `fake` with a clean `EngineBackend`
+  protocol and shared visual/protocol constants in `torsh/_theme.py`.
+- **New CLI & RPC capabilities**: `magnet` URI retrieval, `add_tracker` /
+  `remove_tracker` management, torrent creation (`create`), piece availability
+  maps (`pieces_map`), peer transport (`TCP`/`uTP`), tracker tier & leech
+  counts, and daemon `health` RPC.
+- **TUI enhancements**:
+  - `y` copies the focused torrent's magnet URI to the clipboard; `e` exports
+    a `.torrent` file.
+  - Inline file priority controls (`h`/`n`/`l`/`s`/`space`) directly on the
+    Files details tab, plus `j`/`k`/`g`/`G` navigation on whichever details
+    table is focused.
+  - Piece-map availability strip (`░▒▓█`), active duration, next announce,
+    tracker, file count, private flag, creator, and comment in the Overview
+    pane; peer transport (`via`) sorted by speed; tracker tiers and
+    `seeds/leeches`.
+  - Active sort column header indicators (`▲`/`▼`), expanded command palette,
+    aligned status filter cycle (`active`, `queued`), and reconnect dimming
+    with exponential backoff.
+
+### Changed
+
+- **TUI responsiveness & ergonomics**: hidden `#filter-bar` now uses
+  `display: none` (preventing Tab focus traps), responsive modal heights on
+  80×24 terminals, `PrioritiesModal` Enter no longer overrides Cancel,
+  `AddTorrentModal` respects `downloads.start_paused` and reports empty input,
+  in-place diffing on details sub-tables preserves cursor/scroll position, and
+  UI config persistence runs off the event loop via locked `update_config`.
+- **Packaging, CI, and release workflows**: added least-privilege workflow
+  permissions and job timeouts, pip caching on `pyproject.toml`, coverage
+  reporting in CI, clean-venv smoke checks for both wheel and sdist (plus
+  `twine check`), serialized `github_release` after `publish_pypi`, and
+  PEP-668-safe `Makefile` builds.
+
+### Security & Reliability
+
+- Escaped all untrusted strings (torrent names, paths, filter queries, tracker
+  messages, errors) and stripped ANSI/control characters across TUI widgets,
+  modals, and toasts to prevent Rich markup injection.
+- Hardened daemon lifecycle, exclusive lockfile handling, concurrent config
+  updates, RPC parameter validation, and TUI refresh/details race guards
+  (sequence-checked async detail fetches, stale selection pruning, and
+  filter-scoped bulk targets).
+
 ## [1.0.0]
 
 torsh stops being a Transmission remote and becomes a BitTorrent client.
@@ -80,4 +129,5 @@ torsh stops being a Transmission remote and becomes a BitTorrent client.
 - A daemon that dies on startup is reported immediately, with its last log
   lines, rather than after the full 15-second startup budget.
 
+[Unreleased]: https://github.com/sowhoia/torsh/compare/v1.0.0...HEAD
 [1.0.0]: https://github.com/sowhoia/torsh/releases/tag/v1.0.0

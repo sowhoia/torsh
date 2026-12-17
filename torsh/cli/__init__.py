@@ -33,7 +33,22 @@ click.rich_click.COMMAND_GROUPS = {
     "torsh": [
         {
             "name": "Torrents",
-            "commands": ["add", "get", "ls", "info", "pause", "resume", "rm", "files", "peers", "trackers"],
+            "commands": [
+                "add",
+                "get",
+                "ls",
+                "info",
+                "pause",
+                "resume",
+                "rm",
+                "files",
+                "peers",
+                "trackers",
+                "magnet",
+                "path",
+                "inspect",
+                "create",
+            ],
         },
         {
             "name": "Tuning",
@@ -92,6 +107,10 @@ main.add_command(torrents.rm)
 main.add_command(torrents.files)
 main.add_command(torrents.peers)
 main.add_command(torrents.trackers)
+main.add_command(torrents.magnet)
+main.add_command(torrents.path)
+main.add_command(torrents.inspect)
+main.add_command(torrents.create)
 
 # Tuning
 main.add_command(torrents.speed)

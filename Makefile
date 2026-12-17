@@ -1,9 +1,7 @@
-APP?=torsh
-VERSION?=$(shell python3 -c "import torsh;print(torsh.__version__)" 2>/dev/null || echo 1.0.0)
 DIST_DIR:=dist
 PY:=.venv/bin/python
 
-.PHONY: dev test cov fmt lint check run dist brew clean
+.PHONY: dev test cov fmt lint check run dist brew-sha brew clean
 
 ## Development
 
@@ -33,12 +31,12 @@ run:                            ## launch the TUI from the venv
 
 ## Packaging
 
-dist:                           ## build sdist + wheel into dist/
-	python3 -m pip install --upgrade build
-	python3 -m build
+dist: clean                     ## build sdist + wheel into dist/
+	$(PY) -m build --version >/dev/null 2>&1 || uv pip install --python $(PY) --upgrade build
+	$(PY) -m build
 
 brew-sha:                       ## print the published sdist sha256, for packaging/homebrew/torsh.rb
-	curl -sL https://pypi.org/pypi/torsh/json | \
+	curl -fsSL https://pypi.org/pypi/torsh/json | \
 		$(PY) -c "import json,sys; d=json.load(sys.stdin); print(next(u['digests']['sha256'] for u in d['urls'] if u['packagetype']=='sdist' and u['filename']==f'torsh-{d[\"info\"][\"version\"]}.tar.gz'))"
 
 brew:

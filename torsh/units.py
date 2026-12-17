@@ -8,6 +8,7 @@ aligned output that reads well in tables.
 
 from __future__ import annotations
 
+import math
 import re
 
 _BINARY_STEPS = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
@@ -38,13 +39,14 @@ _UNLIMITED_WORDS = {"off", "none", "unlimited", "inf", "0"}
 
 def fmt_size(n: float | int | None, *, precision: int = 1) -> str:
     """``1536`` → ``"1.5 KiB"``.  ``None`` → ``"—"``."""
-    if n is None:
+    if n is None or not math.isfinite(n):
         return "—"
     value = float(max(0, n))
     for unit in _BINARY_STEPS:
-        if value < 1024.0 or unit == _BINARY_STEPS[-1]:
-            if unit == "B":
+        if unit == "B":
+            if value < 1024.0:
                 return f"{int(value)} B"
+        elif unit == _BINARY_STEPS[-1] or (value < 1024.0 and round(value, precision) < 1024.0):
             return f"{value:.{precision}f} {unit}"
         value /= 1024.0
     return f"{value:.{precision}f} PiB"  # pragma: no cover - unreachable
@@ -72,7 +74,11 @@ def parse_size(text: str | int | float | None) -> int:
     """
     if text is None:
         return 0
+    if isinstance(text, bool):
+        raise ValueError(f"can't parse boolean size {text!r}")
     if isinstance(text, (int, float)):
+        if not math.isfinite(text):
+            raise ValueError(f"can't parse non-finite size {text!r}")
         return max(0, int(text))
     cleaned = text.strip().lower().removesuffix("/s")  # tolerate "2M/s"
     if cleaned in _UNLIMITED_WORDS:
@@ -84,23 +90,14 @@ def parse_size(text: str | int | float | None) -> int:
     multiplier = _SUFFIXES.get(suffix)
     if multiplier is None:
         raise ValueError(f"unknown unit {suffix!r} in {text!r} (try K, M, G)")
-    return int(float(number) * multiplier)
+    result = float(number) * multiplier
+    if not math.isfinite(result):
+        raise ValueError(f"size out of range: {text!r}")
+    return int(result)
 
 
-def fmt_duration(seconds: float | int | None, *, compact: bool = True) -> str:
-    """Seconds → ``"4m 12s"`` / ``"2h 05m"`` / ``"3d 4h"``.
-
-    Negative or ``None`` → ``"—"`` (unknown); > 30 days → ``"∞"`` — a torrent
-    ETA that long is noise, not information.
-    """
-    if seconds is None or seconds < 0:
-        return "—"
-    seconds = int(seconds)
-    if seconds == 0:
-        return "0s"
-    if seconds > 30 * 86400:
-        return "∞"
-    days, rem = divmod(seconds, 86400)
+def _format_seconds(whole: int, *, compact: bool) -> str:
+    days, rem = divmod(whole, 86400)
     hours, rem = divmod(rem, 3600)
     minutes, secs = divmod(rem, 60)
     if days:
@@ -110,6 +107,29 @@ def fmt_duration(seconds: float | int | None, *, compact: bool = True) -> str:
     if minutes:
         return f"{minutes}m {secs:02d}s"
     return f"{secs}s"
+
+
+def fmt_duration(seconds: float | int | None, *, compact: bool = True) -> str:
+    """Seconds → ``"4m 12s"`` / ``"2h 05m"`` / ``"3d 4h"``.
+
+    Negative, ``NaN``, or ``None`` → ``"—"`` (unknown); ``+inf`` or > 30 days →
+    ``"∞"`` — a torrent ETA that long is noise, not information.
+    """
+    if seconds is None:
+        return "—"
+    if isinstance(seconds, float):
+        if math.isnan(seconds):
+            return "—"
+        if math.isinf(seconds):
+            return "∞" if seconds > 0 else "—"
+    if seconds < 0:
+        return "—"
+    whole = int(seconds)
+    if whole == 0:
+        return "0s"
+    if whole > 30 * 86400:
+        return "∞"
+    return _format_seconds(whole, compact=compact)
 
 
 def fmt_eta(seconds: float | int | None) -> str:

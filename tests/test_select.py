@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from torsh.select import SORT_KEYS, SelectorError, resolve, resolve_many
+from torsh.select import GROUPS, SORT_KEYS, SelectorError, resolve, resolve_many, resolve_one
 
 
 def t(id, hash, name, status="downloading", progress=0.5):
@@ -93,3 +93,46 @@ def test_sort_keys_cover_every_column_and_order_sensibly():
     assert [r["id"] for r in sorted(rows, key=SORT_KEYS["size"])] == [1, 2]
     # An unknown ETA sorts last, not first — "—" is not "arriving now".
     assert [r["id"] for r in sorted(rows, key=SORT_KEYS["eta"])] == [2, 1]
+
+
+def test_queued_and_paused_groups_are_distinct():
+    rows = [
+        t(1, "a" * 40, "Paused One", status="paused"),
+        t(2, "b" * 40, "Queued One", status="queued"),
+    ]
+    assert "queued" in GROUPS
+    assert [x["id"] for x in resolve("paused", rows)] == [1]
+    assert [x["id"] for x in resolve("queued", rows)] == [2]
+
+
+def test_unicode_superscript_digit_does_not_crash():
+    rows = [t(1, "a" * 40, "E=mc²"), t(2, "b" * 40, "Other")]
+    assert resolve("²", rows)[0]["id"] == 1
+    with pytest.raises(SelectorError, match="nothing matches"):
+        resolve("³", rows)
+
+
+def test_all_digit_hash_prefix_resolves_when_no_id_matches():
+    rows = [
+        t(1, "123456" + "a" * 34, "Numeric Hash"),
+        t(2, "987654" + "b" * 34, "Movie 5555"),
+    ]
+    assert resolve("1234", rows)[0]["id"] == 1
+    # Exact id still wins if a torrent actually has that integer id.
+    rows_with_id = [*rows, t(1234, "f" * 40, "Actual ID 1234")]
+    assert resolve("1234", rows_with_id)[0]["id"] == 1234
+    # Still never falls through to name stage!
+    with pytest.raises(SelectorError, match="no torrent with id 5555"):
+        resolve("5555", rows)
+
+
+def test_ambiguous_hash_prefix_lists_candidates():
+    with pytest.raises(SelectorError, match=r"#1 Ubuntu 24\.04 LTS.*#2 Fedora Workstation"):
+        resolve("aaaa", TORRENTS)
+
+
+def test_resolve_one_returns_single_and_rejects_multi():
+    assert resolve_one("fedora", TORRENTS)["id"] == 2
+    assert resolve_one("paused", TORRENTS)["id"] == 3
+    with pytest.raises(SelectorError, match=r"expected one.*#1 Ubuntu 24\.04 LTS"):
+        resolve_one("all", TORRENTS)

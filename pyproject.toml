@@ -48,7 +48,9 @@ dev = [
 
 [project.urls]
 Homepage = "https://github.com/sowhoia/torsh"
+Repository = "https://github.com/sowhoia/torsh"
 Issues = "https://github.com/sowhoia/torsh/issues"
+Changelog = "https://github.com/sowhoia/torsh/blob/main/CHANGELOG.md"
 
 [project.scripts]
 torsh = "torsh.cli:main"

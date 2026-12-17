@@ -95,3 +95,23 @@ def test_supported_pythons_match_the_classifiers(pyproject):
     }
     assert floor.group(1) in classified
     assert classified == {f"3.{minor}" for minor in range(int(floor.group(1).split(".")[1]), 14)}
+
+
+def test_changelog_tracks_unreleased_and_current_version():
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [Unreleased]" in changelog
+    assert "## [1.0.0]" in changelog
+    assert f"## [{torsh.__version__}]" in changelog
+
+
+def test_ci_python_matrix_matches_pyproject_classifiers(pyproject):
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    match = re.search(r"^\s*python:\s*\[([^\]]+)\]", ci, re.MULTILINE)
+    assert match, "ci.yml has no python matrix"
+    matrix = {item.strip().strip("\"'") for item in match.group(1).split(",") if item.strip()}
+    classified = {
+        line.rsplit(" :: ", 1)[1]
+        for line in pyproject["project"]["classifiers"]
+        if line.startswith("Programming Language :: Python :: 3.")
+    }
+    assert matrix == classified

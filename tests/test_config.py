@@ -157,3 +157,166 @@ def test_legacy_yaml_migration():
     )
     config = cfg.load()
     assert config.downloads.resolved_dir() == Path("/data/torrents")
+
+
+def test_legacy_yaml_migration_strips_comments_and_keeps_quoted_hash():
+    legacy = paths.legacy_config_file()
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text(
+        "paths:\n  download_dir: /data/torrents  # inline comment\n",
+        encoding="utf-8",
+    )
+    assert cfg.load(create=False).downloads.dir == "/data/torrents"
+
+    legacy.write_text(
+        'paths:\n  download_dir: "/data/my #1 torrents"  # trailing comment\n',
+        encoding="utf-8",
+    )
+    assert cfg.load(create=False).downloads.dir == "/data/my #1 torrents"
+
+
+def test_bool_and_nonfinite_values_in_toml_are_rejected():
+    paths.config_file().parent.mkdir(parents=True, exist_ok=True)
+    paths.config_file().write_text(
+        "[network]\nport = true\nmax_connections = false\n"
+        "[limits]\ndownload = true\nupload = false\nratio = inf\n"
+        "[ui]\nrefresh_hz = nan\n"
+        "[daemon]\nresume_save_minutes = inf\n",
+        encoding="utf-8",
+    )
+    config = cfg.load()
+    assert config.network.port == 0
+    assert config.network.max_connections == 400
+    assert config.limits.download == 0
+    assert config.limits.upload == 0
+    assert config.limits.ratio == 0.0
+    assert config.ui.refresh_hz == 1.0
+    assert config.daemon.resume_save_minutes == 3.0
+
+
+def test_clamp_bounds_rates_and_nonfinite_ratio():
+    from torsh._theme import MAX_RATE
+
+    config = cfg.Config()
+    config.limits.download = MAX_RATE + 500
+    config.limits.upload = -100
+    config.limits.ratio = float("nan")
+    cfg.save(config)
+
+    loaded = cfg.load()
+    assert loaded.limits.download == MAX_RATE
+    assert loaded.limits.upload == 0
+    assert loaded.limits.ratio == 0.0
+
+
+def test_load_create_false_and_readonly_config_dir(tmp_path, monkeypatch):
+    assert not paths.config_file().exists()
+    cfg.load(create=False)
+    assert not paths.config_file().exists()
+
+    ro = tmp_path / "ro_cfg"
+    ro.mkdir(mode=0o500)
+    monkeypatch.setenv("TORSH_CONFIG_DIR", str(ro))
+    try:
+        loaded = cfg.load(create=True)
+        assert loaded.network.dht is True
+        assert not (ro / "config.toml").exists()
+    finally:
+        ro.chmod(0o700)
+
+
+def test_env_port_is_clamped(monkeypatch):
+    monkeypatch.setenv("TORSH_PORT", "99999")
+    assert cfg.load(create=False).network.port == 65535
+    monkeypatch.setenv("TORSH_PORT", "-42")
+    assert cfg.load(create=False).network.port == 0
+
+
+def test_network_interface_roundtrips():
+    config = cfg.load()
+    assert config.network.interface == ""
+    assert cfg.set_key(config, "network.interface", "wg0") == "wg0"
+    cfg.save(config)
+    assert cfg.load().network.interface == "wg0"
+
+
+@pytest.mark.parametrize(
+    "key,bad",
+    [
+        ("network.encryption", "strict"),
+        ("network.port", "-1"),
+        ("network.port", "70000"),
+        ("network.max_connections", "10"),
+        ("network.max_connections", "20000"),
+        ("limits.active_downloads", "0"),
+        ("limits.active_downloads", "1001"),
+        ("limits.active_seeds", "0"),
+        ("limits.active_seeds", "1001"),
+        ("limits.ratio", "-0.5"),
+        ("limits.ratio", "nan"),
+        ("limits.ratio", "inf"),
+        ("limits.download", "3G"),
+        ("limits.upload", "3G"),
+        ("ui.refresh_hz", "0.1"),
+        ("ui.refresh_hz", "20"),
+        ("ui.refresh_hz", "nan"),
+        ("ui.sort", "colour"),
+        ("ui.sort", "-colour"),
+        ("ui.status_filter", "sideways"),
+        ("daemon.resume_save_minutes", "0.1"),
+        ("daemon.resume_save_minutes", "120"),
+        ("daemon.resume_save_minutes", "inf"),
+    ],
+)
+def test_set_key_validates_bounds_and_enums(key, bad):
+    config = cfg.Config()
+    before = cfg.get_key(config, key)
+    with pytest.raises(ValueError):
+        cfg.set_key(config, key, bad)
+    assert cfg.get_key(config, key) == before
+
+
+def test_update_config_serializes_concurrent_writers():
+    import threading
+
+    cfg.load()
+    errors: list[BaseException] = []
+
+    def bump_port() -> None:
+        try:
+            for i in range(1, 15):
+                cfg.update_config(lambda c, v=i: setattr(c.network, "port", 6000 + v))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    def bump_downloads() -> None:
+        try:
+            for i in range(1, 15):
+                cfg.update_config(lambda c, v=i: setattr(c.limits, "active_downloads", v))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t1 = threading.Thread(target=bump_port)
+    t2 = threading.Thread(target=bump_downloads)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    assert not errors
+    final = cfg.load(env=False)
+    assert final.network.port == 6014
+    assert final.limits.active_downloads == 14
+
+
+def test_update_config_refuses_to_overwrite_broken_toml(isolated_home):
+    from torsh import paths
+
+    paths.ensure_dirs()
+    broken = "not valid = [toml\n"
+    paths.config_file().write_text(broken, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="not valid TOML"):
+        cfg.update_config(lambda c: setattr(c.limits, "download", 1024))
+
+    assert paths.config_file().read_text(encoding="utf-8") == broken

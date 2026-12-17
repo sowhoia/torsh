@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-_ALERT_THREAD = "torsh-alerts"  # torsh.engine names its pump thread this
+_ENGINE_THREADS = frozenset({"torsh-alerts", "torsh-store"})  # torsh.engine background threads
 
 
 @pytest.fixture(autouse=True)
@@ -25,6 +25,9 @@ def isolated_home(tmp_path, monkeypatch):
     monkeypatch.setenv("TORSH_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("TORSH_DOWNLOAD_DIR", raising=False)
     monkeypatch.delenv("TORSH_PORT", raising=False)
+    monkeypatch.delenv("TORSH_SOCKET", raising=False)
+    monkeypatch.delenv("TORSH_DEBUG", raising=False)
+    monkeypatch.delenv("TORSH_LOG_LEVEL", raising=False)
     return tmp_path
 
 
@@ -32,17 +35,17 @@ def isolated_home(tmp_path, monkeypatch):
 def no_leaked_engines():
     """Fail the test that leaves a libtorrent session running behind it.
 
-    Every :class:`~torsh.engine.Engine` owns an alert-pump thread, so a
-    lingering one means a whole session — sockets, disk handles, a DHT node —
-    escaped into the rest of the run.  That is how a green suite starts
-    flaking, and it hides exactly the shutdown bugs these tests exist to
-    catch.  Autouse, so it tears down after the daemon fixtures do.
+    Every :class:`~torsh.engine.Engine` owns background alert-pump and store
+    threads, so a lingering one means a whole session — sockets, disk handles,
+    a DHT node — escaped into the rest of the run.  That is how a green suite
+    starts flaking, and it hides exactly the shutdown bugs these tests exist
+    to catch.  Autouse, so it tears down after the daemon fixtures do.
     """
-    before = {t.ident for t in threading.enumerate() if t.name == _ALERT_THREAD}
+    before = {t.ident for t in threading.enumerate() if t.name in _ENGINE_THREADS}
     yield
 
     def leaked() -> list[threading.Thread]:
-        return [t for t in threading.enumerate() if t.name == _ALERT_THREAD and t.ident not in before]
+        return [t for t in threading.enumerate() if t.name in _ENGINE_THREADS and t.ident not in before]
 
     # A joined pump can take a beat to actually retire; only a thread that is
     # still there after a grace period is a genuine leak.
